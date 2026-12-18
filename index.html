@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Slosh - 2D liquid particles</title>
+<meta name="claude:search" content="A 2D liquid particle simulation that fills a phone screen with blue water particles. Tilt the phone, run the automatic swing, or drag a finger to make the liquid slosh around. Dark background, glowing blue particles coloured by speed, sliders for particle count and viscosity. Also known as a fluid sim, water slosh toy or position-based fluids demo.">
+<!-- tilt: needs DeviceMotion, which only works when this file is opened as its own HTTPS page, not inside a sandboxed frame -->
+
+<style>
+html,body{margin:0;height:100%;background:#05080d;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;color:#cfe8f5;touch-action:none;-webkit-user-select:none;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hud{position:fixed;left:10px;bottom:calc(8px + env(safe-area-inset-bottom));font:11px monospace;color:#5f8aa0;pointer-events:none;text-shadow:0 0 4px #000}
+#gear{position:fixed;top:calc(8px + env(safe-area-inset-top));right:10px;width:40px;height:40px;border-radius:20px;border:1px solid #2a4458;background:#0b1620cc;color:#9fd;font-size:20px}
+#panel{position:fixed;left:8px;right:8px;top:calc(54px + env(safe-area-inset-top));padding:10px;border-radius:14px;background:#0b1620ea;border:1px solid #1e3446;display:flex;flex-direction:column;gap:10px}
+#panel.hidden{display:none}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button.b{flex:1;min-width:70px;padding:10px 8px;border-radius:10px;border:1px solid #2a4458;background:#12283a;color:#dff;font-size:14px}
+button.b.on{background:#1d6fa5;border-color:#5ec8ff}
+label{display:flex;flex-direction:column;flex:1;min-width:130px;font-size:12px;color:#8fb3c7;gap:2px}
+input[type=range]{width:100%}
+#msg{font-size:12px;color:#e8c27a;min-height:14px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<button id="gear" aria-label="settings">&#9881;</button>
+<div id="panel">
+  <div class="row">
+    <button class="b" id="bTilt">Tilt</button>
+    <button class="b" id="bSwing">Swing</button>
+    <button class="b" id="bReset">Reset</button>
+    <button class="b" id="bPause">Pause</button>
+  </div>
+  <div class="row">
+    <label>Particles: <span id="nVal"></span><input type="range" id="nSl" min="500" max="5000" step="250" value="2000"></label>
+    <label>Viscosity: <span id="vVal"></span><input type="range" id="vSl" min="0" max="0.3" step="0.01" value="0.05"></label>
+  </div>
+  <div id="msg"></div>
+</div>
+
+<script id="sim">
+// ---------- 2D position-based fluid (PBF), no DOM here ----------
+const W = 1;                 // world width; height follows screen aspect
+let H = 2;
+const G = 12;                // gravity in world units / s^2
+let SUB = 6; const ITER = 2, MAXN = 40;
+let N = 3000, visc = 0.05;
+let d, h, h2, cW, rho0, invRho0, invRho02, eps, pad;
+let x, y, vx, vy, px, py, dpx, dpy, lam, nb, nc;
+let cellStart, cellFill, cellItems, gw, gh;
+const ptr = { down: false, x: 0, y: 0, vx: 0, vy: 0 };
+
+function initSim(n, height) {
+  N = n; H = height;
+  SUB = Math.max(5, Math.ceil(6 * Math.sqrt(N / 3000)));
+  d = Math.sqrt(0.38 * W * H / N);
+  h = 2.1 * d; h2 = h * h;
+  pad = 0.5 * d;
+  cW = 10 / (Math.PI * Math.pow(h, 5));          // spiky kernel 2D
+  rho0 = 0; let g2 = 0;
+  for (let i = -4; i <= 4; i++) for (let j = -4; j <= 4; j++) {
+    const r = d * Math.hypot(i, j);
+    if (r < h) {
+      const q = h - r; rho0 += cW * q * q * q;
+      if (r > 0) g2 += (3 * cW * q * q) ** 2;
+    }
+  }
+  invRho0 = 1 / rho0; invRho02 = invRho0 * invRho0;
+  eps = g2 * invRho02;
+  x = new Float32Array(N); y = new Float32Array(N);
+  vx = new Float32Array(N); vy = new Float32Array(N);
+  px = new Float32Array(N); py = new Float32Array(N);
+  dpx = new Float32Array(N); dpy = new Float32Array(N);
+  lam = new Float32Array(N);
+  nb = new Int32Array(N * MAXN); nc = new Uint8Array(N);
+  gw = Math.ceil(W / h) + 2; gh = Math.ceil(H / h) + 2;
+  cellStart = new Int32Array(gw * gh + 1);
+  cellFill = new Int32Array(gw * gh);
+  cellItems = new Int32Array(N);
+  const cols = Math.max(1, Math.floor((W - 2 * pad) / d));
+  const x0 = (W - cols * d) / 2;
+  for (let k = 0; k < N; k++) {
+    const c = k % cols, r = (k / cols) | 0;
+    x[k] = x0 + (c + 0.5) * d + (Math.random() - 0.5) * 0.1 * d;
+    y[k] = H - pad - (r + 0.5) * d + (Math.random() - 0.5) * 0.1 * d;
+    vx[k] = 0; vy[k] = 0;
+  }
+}
+
+function buildGrid() {
+  const nCells = gw * gh;
+  cellStart.fill(0);
+  for (let i = 0; i < N; i++) {
+    const c = ((py[i] / h) | 0) * gw + ((px[i] / h) | 0);
+    cellStart[c + 1]++;
+  }
+  for (let c = 0; c < nCells; c++) cellStart[c + 1] += cellStart[c];
+  for (let c = 0; c < nCells; c++) cellFill[c] = cellStart[c];
+  for (let i = 0; i < N; i++) {
+    const c = ((py[i] / h) | 0) * gw + ((px[i] / h) | 0);
+    cellItems[cellFill[c]++] = i;
+  }
+  for (let i = 0; i < N; i++) {
+    const cx = (px[i] / h) | 0, cy = (py[i] / h) | 0;
+    const xi = px[i], yi = py[i], base = i * MAXN;
+    let n = 0;
+    const y0 = cy > 0 ? cy - 1 : 0, y1 = cy < gh - 1 ? cy + 1 : gh - 1;
+    const x0 = cx > 0 ? cx - 1 : 0, x1 = cx < gw - 1 ? cx + 1 : gw - 1;
+    for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) {
+      const c = yy * gw + xx, e = cellStart[c + 1];
+      for (let k = cellStart[c]; k < e; k++) {
+        const j = cellItems[k];
+        if (j === i) continue;
+        const dx = xi - px[j], dy = yi - py[j];
+        if (dx * dx + dy * dy < h2 && n < MAXN) nb[base + n++] = j;
+      }
+    }
+    nc[i] = n;
+  }
+}
+
+function solve() {
+  const selfRho = cW * h * h * h;
+  for (let i = 0; i < N; i++) {
+    let rho = selfRho, gx = 0, gy = 0, gs = 0;
+    const base = i * MAXN, n = nc[i];
+    for (let k = 0; k < n; k++) {
+      const j = nb[base + k];
+      const dx = px[i] - px[j], dy = py[i] - py[j];
+      const r = Math.sqrt(dx * dx + dy * dy), q = h - r;
+      rho += cW * q * q * q;
+      if (r > 1e-9) {
+        const m = 3 * cW * q * q;
+        const f = m / r;
+        gx -= f * dx; gy -= f * dy; gs += m * m;
+      }
+    }
+    const C = rho * invRho0 - 1;
+    lam[i] = C > 0 ? -C / ((gx * gx + gy * gy + gs) * invRho02 + eps) : 0;
+  }
+  const lim = 0.25 * h, lo = pad, hiX = W - pad, hiY = H - pad;
+  for (let i = 0; i < N; i++) {
+    let ax = 0, ay = 0;
+    const base = i * MAXN, n = nc[i], li = lam[i];
+    for (let k = 0; k < n; k++) {
+      const j = nb[base + k];
+      const dx = px[i] - px[j], dy = py[i] - py[j];
+      const r = Math.sqrt(dx * dx + dy * dy);
+      if (r > 1e-9) {
+        const q = h - r;
+        const f = (li + lam[j]) * (-3 * cW * q * q) / r;
+        ax += f * dx; ay += f * dy;
+      }
+    }
+    let ux = ax * invRho0, uy = ay * invRho0;
+    if (ux > lim) ux = lim; else if (ux < -lim) ux = -lim;
+    if (uy > lim) uy = lim; else if (uy < -lim) uy = -lim;
+    dpx[i] = ux; dpy[i] = uy;
+  }
+  for (let i = 0; i < N; i++) {
+    let a = px[i] + dpx[i], b = py[i] + dpy[i];
+    if (a < lo) a = lo; else if (a > hiX) a = hiX;
+    if (b < lo) b = lo; else if (b > hiY) b = hiY;
+    px[i] = a; py[i] = b;
+  }
+}
+
+function substep(dt, gx, gy) {
+  const lo = pad, hiX = W - pad, hiY = H - pad, vmax = 6;
+  for (let i = 0; i < N; i++) {
+    let a = vx[i] + gx * dt, b = vy[i] + gy * dt;
+    const s2 = a * a + b * b;
+    if (s2 > vmax * vmax) { const s = vmax / Math.sqrt(s2); a *= s; b *= s; }
+    vx[i] = a; vy[i] = b;
+    let X = x[i] + a * dt, Y = y[i] + b * dt;
+    if (X < lo) X = lo; else if (X > hiX) X = hiX;
+    if (Y < lo) Y = lo; else if (Y > hiY) Y = hiY;
+    px[i] = X; py[i] = Y;
+  }
+  buildGrid();
+  for (let it = 0; it < ITER; it++) solve();
+  const inv = 1 / dt;
+  for (let i = 0; i < N; i++) {
+    vx[i] = (px[i] - x[i]) * inv; vy[i] = (py[i] - y[i]) * inv;
+    x[i] = px[i]; y[i] = py[i];
+  }
+  if (visc > 0) {
+    for (let i = 0; i < N; i++) {
+      let ax = 0, ay = 0;
+      const base = i * MAXN, n = nc[i];
+      for (let k = 0; k < n; k++) {
+        const j = nb[base + k];
+        const dx = x[i] - x[j], dy = y[i] - y[j];
+        const q = h - Math.sqrt(dx * dx + dy * dy);
+        const w = cW * q * q * q * invRho0;
+        ax += (vx[j] - vx[i]) * w; ay += (vy[j] - vy[i]) * w;
+      }
+      dpx[i] = ax; dpy[i] = ay;
+    }
+    for (let i = 0; i < N; i++) { vx[i] += visc * dpx[i]; vy[i] += visc * dpy[i]; }
+  }
+}
+
+function stir() {   // finger pushes the liquid along its motion
+  if (!ptr.down) return;
+  const R = 0.14, R2 = R * R;
+  for (let i = 0; i < N; i++) {
+    const dx = x[i] - ptr.x, dy = y[i] - ptr.y, r2 = dx * dx + dy * dy;
+    if (r2 < R2) {
+      const f = (1 - Math.sqrt(r2) / R) * 0.35;
+      vx[i] += (ptr.vx - vx[i]) * f; vy[i] += (ptr.vy - vy[i]) * f;
+    }
+  }
+}
+
+function frame(gx, gy) {   // one 1/60 s frame
+  stir();
+  const dt = 1 / 60 / SUB;
+  for (let s = 0; s < SUB; s++) substep(dt, gx, gy);
+}
+</script>
+
+<script id="ui">
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+let DPR = Math.min(window.devicePixelRatio || 1, 2), S = 1;
+let paused = false, swing = false, tiltOn = false, tiltSeen = 0;
+let gx = 0, gy = G, tgx = 0, tgy = G;
+let raw = { x: 0, y: 9.81 };
+let fps = 60, t0 = performance.now(), acc = 0, simT = 0;
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent);
+const COLS = ['#1b46b8', '#2563eb', '#3b82f6', '#38bdf8', '#8fdcff', '#eaf9ff'];
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.round(innerWidth * DPR); cv.height = Math.round(innerHeight * DPR);
+  S = cv.width / W;
+  initSim(+$('nSl').value, cv.height / S);
+}
+let rzT; addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(resize, 200); });
+
+function draw() {
+  ctx.fillStyle = '#05080d'; ctx.fillRect(0, 0, cv.width, cv.height);
+  const r = d * 0.62 * S, inv = 1 / 3.2;
+  const bk = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    const s = Math.sqrt(vx[i] * vx[i] + vy[i] * vy[i]) * inv;
+    bk[i] = s > 5 ? 5 : (s | 0);
+  }
+  for (let b = 0; b < 6; b++) {
+    ctx.fillStyle = COLS[b]; ctx.beginPath();
+    for (let i = 0; i < N; i++) if (bk[i] === b) {
+      const X = x[i] * S, Y = y[i] * S;
+      ctx.moveTo(X + r, Y); ctx.arc(X, Y, r, 0, 6.2832);
+    }
+    ctx.fill();
+  }
+  ctx.strokeStyle = '#1e3446'; ctx.lineWidth = 2 * DPR;
+  ctx.strokeRect(1, 1, cv.width - 2, cv.height - 2);
+}
+
+function readGravity(t) {
+  if (swing) {
+    const a = 1.05 * Math.sin(t * 1.5) + 0.25 * Math.sin(t * 3.7);
+    tgx = G * Math.sin(a); tgy = G * Math.cos(a);
+  } else if (tiltOn && performance.now() - tiltSeen < 1500) {
+    let ax = raw.x, ay = raw.y;
+    if (isIOS) { ax = -ax; ay = -ay; }
+    const ang = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+    let sx, sy;
+    switch ((ang + 360) % 360) {
+      case 90:  sx = -ay; sy = -ax; break;
+      case 180: sx = ax;  sy = -ay; break;
+      case 270: sx = ay;  sy = ax;  break;
+      default:  sx = -ax; sy = ay;
+    }
+    const k = G / 9.81;
+    tgx = sx * k; tgy = sy * k;
+    const m = Math.hypot(tgx, tgy), mx = 2.5 * G;
+    if (m > mx) { tgx *= mx / m; tgy *= mx / m; }
+  } else { tgx = 0; tgy = G; }
+  gx += (tgx - gx) * 0.4; gy += (tgy - gy) * 0.4;
+}
+
+function loop(now) {
+  const el = Math.min((now - t0) / 1000, 1 / 20); t0 = now;
+  fps += (1 / Math.max(el, 1e-4) - fps) * 0.05;
+  if (!paused) {
+    acc += el;
+    let steps = 0;
+    while (acc >= 1 / 60 && steps < 2) {
+      simT += 1 / 60; readGravity(simT); frame(gx, gy); acc -= 1 / 60; steps++;
+    }
+    if (steps === 2) acc = 0;
+  }
+  draw();
+  $('hud').textContent = `${N} particles  ${fps.toFixed(0)} fps` + (tiltOn ? '  tilt' : '') + (swing ? '  swing' : '');
+  requestAnimationFrame(loop);
+}
+
+// controls
+$('gear').onclick = () => $('panel').classList.toggle('hidden');
+$('bReset').onclick = () => resize();
+$('bPause').onclick = e => { paused = !paused; e.target.classList.toggle('on', paused); };
+$('bSwing').onclick = e => { swing = !swing; e.target.classList.toggle('on', swing); };
+$('nSl').oninput = () => { $('nVal').textContent = $('nSl').value; };
+$('nSl').onchange = () => resize();
+$('vSl').oninput = () => { visc = +$('vSl').value; $('vVal').textContent = visc.toFixed(2); };
+$('nVal').textContent = $('nSl').value; $('vVal').textContent = (+$('vSl').value).toFixed(2);
+
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (a && a.x != null && a.y != null) { raw.x = a.x; raw.y = a.y; tiltSeen = performance.now(); }
+}
+$('bTilt').onclick = async e => {
+  const btn = e.target, msg = $('msg');
+  if (tiltOn) { tiltOn = false; btn.classList.remove('on'); removeEventListener('devicemotion', onMotion); msg.textContent = ''; return; }
+  try {
+    if (window.DeviceMotionEvent && typeof DeviceMotionEvent.requestPermission === 'function') {
+      const p = await DeviceMotionEvent.requestPermission();
+      if (p !== 'granted') { msg.textContent = 'Motion permission denied.'; return; }
+    }
+  } catch (err) { msg.textContent = 'Motion permission error.'; return; }
+  swing = false; $('bSwing').classList.remove('on');
+  tiltOn = true; btn.classList.add('on');
+  addEventListener('devicemotion', onMotion);
+  try { if (navigator.wakeLock) navigator.wakeLock.request('screen'); } catch (err) {}
+  msg.textContent = 'Tilt on. Move or tilt the phone.';
+  setTimeout(() => {
+    if (tiltOn && performance.now() - tiltSeen > 1500)
+      msg.textContent = 'No sensor data here (page may block sensors). Use Swing or drag the liquid.';
+  }, 1800);
+};
+
+// finger stirring
+function wp(e) { return { x: e.clientX * DPR / S, y: e.clientY * DPR / S }; }
+cv.addEventListener('pointerdown', e => { const p = wp(e); ptr.down = true; ptr.x = p.x; ptr.y = p.y; ptr.vx = ptr.vy = 0; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  if (!ptr.down) return;
+  const p = wp(e);
+  ptr.vx = (p.x - ptr.x) * 40; ptr.vy = (p.y - ptr.y) * 40;   // approx world units/s
+  ptr.x = p.x; ptr.y = p.y;
+});
+const up = () => { ptr.down = false; };
+cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+setInterval(() => { ptr.vx *= 0.6; ptr.vy *= 0.6; }, 50);
+
+resize();
+requestAnimationFrame(t => { t0 = t; loop(t); });
+</script>
+</body>
+</html>
