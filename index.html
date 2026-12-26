@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
 <title>Slosh - 2D liquid particles</title>
-<meta name="claude:search" content="A 2D two-liquid particle simulation: heavy blue liquid, lighter red liquid and light yellow balls that float on top and separate again after mixing. Tilt the phone, run the automatic swing, or drag a finger to make the liquid slosh around. Dark background, glowing blue particles coloured by speed, sliders for particle count and viscosity. Also known as a fluid sim, water slosh toy or position-based fluids demo.">
+<meta name="claude:search" content="A 2D two-liquid particle simulation: heavy blue liquid, lighter red liquid and yellow helium-balloon balls that rise to the top of the screen. Tilt the phone, run the automatic swing, or drag a finger to make the liquid slosh around. Dark background, glowing blue particles coloured by speed, sliders for particle count and viscosity. Also known as a fluid sim, water slosh toy or position-based fluids demo.">
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#05080d">
 <meta name="mobile-web-app-capable" content="yes">
@@ -61,7 +61,7 @@ const W = 1;                 // world width; height follows screen aspect
 let H = 2;
 const G = 12;                // gravity in world units / s^2
 let SUB = 6; const ITER = 2, MAXN = 40;
-let N = 3000, visc = 0.05, BU = 2.5;   // BU: buoyancy of the red (lighter) liquid
+let N = 3000, visc = 0.05, BU = 2.5, YB = 1.0;   // YB: how hard the yellow balloons pull up   // BU: buoyancy of the red (lighter) liquid
 let typ = new Uint8Array(0);
 let d, h, h2, cW, rho0, invRho0, invRho02, eps, pad;
 let x, y, vx, vy, px, py, dpx, dpy, lam, nb, nc;
@@ -103,7 +103,7 @@ function initSim(n, height, redFrac, yelFrac) {
     x[k] = x0 + (c + 0.5) * d + (Math.random() - 0.5) * 0.1 * d;
     y[k] = H - pad - (r + 0.5) * d + (Math.random() - 0.5) * 0.1 * d;
     vx[k] = 0; vy[k] = 0;
-    // layers from the bottom: blue, red, yellow (lightest, on top)
+    // layers from the bottom: blue, red, yellow (balloons start at the top)
     const nB = Math.round(N * (1 - (redFrac || 0) - (yelFrac || 0))), nR = Math.round(N * (redFrac || 0));
     typ[k] = k < nB ? 0 : (k < nB + nR ? 1 : 2);
   }
@@ -198,9 +198,10 @@ function substep(dt, gx, gy) {
   for (let i = 0; i < N; i++) {
     let k0 = 1;   // a lighter liquid feels buoyancy while surrounded by heavier ones: gravity factor 1 - BU * (share of heavier neighbours)
     const ti = typ[i];
-    if (ti) {
+    if (ti === 2) k0 = -YB;   // yellow: helium balloons, always pulled up against gravity
+    else if (ti === 1) {
       const n = nc[i];
-      if (n) { let hv = 0; const base = i * MAXN; for (let k = 0; k < n; k++) if (typ[nb[base + k]] < ti) hv++; k0 = 1 - BU * (ti === 1 ? 1 : 1.4) * hv / n; }
+      if (n) { let hv = 0; const base = i * MAXN; for (let k = 0; k < n; k++) if (typ[nb[base + k]] === 0) hv++; k0 = 1 - BU * hv / n; }
     }
     let a = vx[i] + gx * dt * k0, b = vy[i] + gy * dt * k0;
     const s2 = a * a + b * b;
@@ -292,6 +293,13 @@ function draw() {
     }
     ctx.fill();
   }
+  ctx.fillStyle = 'rgba(255,255,255,0.5)'; ctx.beginPath();
+  const hr = r * 0.32, ho = r * 0.38;
+  for (let i = 0; i < N; i++) if (typ[i] === 2) {
+    const X = x[i] * S - ho, Y = y[i] * S - ho;
+    ctx.moveTo(X + hr, Y); ctx.arc(X, Y, hr, 0, 6.2832);
+  }
+  ctx.fill();
   ctx.strokeStyle = '#1e3446'; ctx.lineWidth = 2 * DPR;
   ctx.strokeRect(1, 1, cv.width - 2, cv.height - 2);
 }
